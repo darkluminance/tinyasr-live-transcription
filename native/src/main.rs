@@ -26,53 +26,38 @@ struct Recorder {
     history: String,
     draft: String,
     caption: String,
-    preceding: String,
     finished: Option<Instant>,
     copied: Option<Instant>,
 }
 
-const HOLD_SECONDS: f32 = 4.;
+const HOLD_SECONDS: f32 = 1.8;
 const FADE_SECONDS: f32 = 0.55;
 
-// Keep the whole draft even when the offline model guesses sentence breaks.
-// Limit only the on-screen tail. Copy all uses the unabridged transcript.
-fn caption_tail(text: &str, limit: usize) -> &str {
-    match text.char_indices().rev().nth(limit) {
-        Some((index, _)) => text[index..]
-            .split_once(' ')
-            .map_or(&text[index..], |(_, rest)| rest),
-        None => text,
+// Same boundary as showCaption() in web/app.js.
+fn current_sentence(text: &str) -> &str {
+    for (offset, _) in text.rmatch_indices(['.', '!', '?']) {
+        let tail = &text[offset + 1..];
+        if tail.starts_with(char::is_whitespace)
+            && tail
+                .trim_start()
+                .starts_with(|ch: char| ch.is_ascii_uppercase())
+        {
+            return tail.trim_start();
+        }
     }
+    text
 }
 
 impl Recorder {
     fn receive_caption(&mut self, text: String, complete: bool) {
-        if text.is_empty() && self.draft.is_empty() {
-            return;
-        }
-        if self.finished.is_some() {
-            self.preceding = std::mem::take(&mut self.caption);
-        }
-        let text = if text.is_empty() {
-            std::mem::take(&mut self.draft)
-        } else {
-            text
-        };
-        let visible = if complete {
-            &text
-        } else {
-            text.strip_suffix('.').unwrap_or(&text)
-        };
-        self.caption = format!("{} {}", self.preceding, visible).trim().to_owned();
+        self.caption = current_sentence(&text).to_owned();
         self.finished = complete.then(Instant::now);
         if complete {
-            if !self.history.is_empty() {
+            if !self.history.is_empty() && !text.is_empty() {
                 self.history.push(' ');
             }
             self.history.push_str(&text);
             self.draft.clear();
-            self.preceding.clear();
-            self.caption = caption_tail(&self.caption, 240).to_owned();
         } else {
             self.draft = text;
         }
@@ -120,7 +105,6 @@ impl Recorder {
             .is_some_and(|t| t.elapsed().as_secs_f32() >= HOLD_SECONDS + FADE_SECONDS)
         {
             self.caption.clear();
-            self.preceding.clear();
             self.finished = None;
         }
         if self
@@ -303,11 +287,6 @@ impl Render for Soundline {
         } else {
             font
         };
-        let columns = (width.min(930.) - 40.) / (font * 0.57);
-        let lines = ((height - 400. * scale - 135.) / (font * 1.5))
-            .floor()
-            .max(2.);
-        let visible = caption_tail(&r.caption, (columns * lines) as usize);
         let mic = centered()
             .size(px(diameter))
             .bg(rgb(TEAL))
@@ -447,7 +426,7 @@ impl Render for Soundline {
                     .text_size(px(font))
                     .font_weight(FontWeight::MEDIUM)
                     .overflow_hidden()
-                    .child(visible.to_owned()),
+                    .child(r.caption.clone()),
             )
             .when(!r.history.is_empty() || !r.draft.is_empty(), |view| {
                 view.child(
@@ -573,20 +552,20 @@ mod tests {
     }
 
     #[test]
-    fn slow_speech_keeps_context_without_duplicating_history() {
+    fn shows_current_sentence_and_preserves_copy_history() {
         let mut r = Recorder::default();
         r.receive_caption("One. Two.".into(), false);
-        assert_eq!(r.caption, "One. Two");
+        assert_eq!(r.caption, "Two.");
         r.receive_caption("One. Two.".into(), true);
-        r.receive_caption("Three.".into(), false);
+        r.receive_caption("Three?".into(), false);
+        assert_eq!(r.caption, "Three?");
+        assert!(r.finished.is_none());
         r.receive_caption("Three more.".into(), true);
         assert_eq!(r.history, "One. Two. Three more.");
-        assert_eq!(r.caption, r.history);
-        r.finished = Some(Instant::now() - Duration::from_secs(5));
+        assert_eq!(r.caption, "Three more.");
+        r.finished = Some(Instant::now() - Duration::from_millis(2400));
         r.poll();
         assert!(r.caption.is_empty());
-        r.receive_caption("Next.".into(), false);
-        assert_eq!(r.caption, "Next");
-        assert_eq!(caption_tail("One. Two. Three.", 7), "Three.");
+        assert_eq!(current_sentence("It is 3.14."), "It is 3.14.");
     }
 }

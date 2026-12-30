@@ -17,8 +17,9 @@ use std::{
 };
 
 const RATE: usize = 16_000;
-const PAUSE: usize = RATE / 2; // 500 ms of silence
-const MAX_PHRASE: usize = RATE * 12;
+const fn ms(duration: usize) -> usize {
+    RATE * duration / 1000
+}
 const WORKER: &str = "soundline-worker.exe";
 const MODEL: &str = "tinyasr-en-ru-uk-q4_0.gguf";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -339,22 +340,18 @@ impl Phrase {
         (rms * 12.).sqrt().min(1.)
     }
 
+    // Keep caption timing in sync with capture() in web/app.js.
     fn ended(&self) -> bool {
-        self.pcm.len() >= MAX_PHRASE || (self.voiced > 0 && self.silence >= PAUSE)
+        self.pcm.len() >= RATE * 8
+            || (self.voiced > 0 && self.silence >= ms(420))
+            || (self.pcm.len() >= RATE * 5 && self.silence >= ms(160))
     }
 
     fn needs_preview(&self) -> bool {
-        let interval = if self.preview == 0 {
-            RATE / 2
-        } else {
-            RATE / 5
-        };
-        // One last preview after the voice stops so the last word appears
-        // without waiting for the full pause timeout.
-        let tail =
-            self.silence >= RATE / 5 && self.preview < self.pcm.len().saturating_sub(self.silence);
-        self.voiced >= RATE / 10
-            && (tail || (self.silence < RATE / 8 && self.pcm.len() - self.preview >= interval))
+        let interval = if self.preview == 0 { ms(600) } else { ms(320) };
+        self.voiced >= ms(100)
+            && self.silence < ms(120)
+            && self.pcm.len() - self.preview >= interval
     }
 
     fn publish(
@@ -514,17 +511,18 @@ mod tests {
     }
 
     #[test]
-    fn handles_leading_silence_and_sends_one_tail_preview() {
+    fn preview_matches_browser_cadence() {
         let mut phrase = Phrase::default();
-        for _ in 0..250 {
-            phrase.append(&[0; 160]);
-            assert!(!phrase.needs_preview());
-        }
-        phrase.append(&[3000; RATE / 2]);
-        phrase.append(&[0; RATE / 4]);
+        phrase.append(&[4000; ms(590)]);
+        assert!(!phrase.needs_preview());
+        phrase.append(&[4000; ms(10)]);
         assert!(phrase.needs_preview());
         phrase.preview = phrase.pcm.len();
-        phrase.append(&[0; RATE / 2]);
+        phrase.append(&[4000; ms(310)]);
+        assert!(!phrase.needs_preview());
+        phrase.append(&[4000; ms(10)]);
+        assert!(phrase.needs_preview());
+        phrase.append(&[0; ms(120)]);
         assert!(!phrase.needs_preview());
     }
 
@@ -566,29 +564,23 @@ mod tests {
     }
 
     #[test]
-    fn short_pauses_do_not_split_long_phrases() {
-        let mut phrase = Phrase::default();
-        for _ in 0..4 {
-            phrase.append(&[4000; RATE]);
-            phrase.append(&[0; RATE * 490 / 1000]);
+    fn web_pause_thresholds() {
+        for (speech, pause) in [(1000, 420), (4830, 170), (5000, 160)] {
+            let mut phrase = Phrase::default();
+            phrase.append(&vec![4000; ms(speech)]);
+            phrase.append(&vec![0; ms(pause - 10)]);
             assert!(!phrase.ended());
+            phrase.append(&[0; ms(10)]);
+            assert!(phrase.ended());
         }
-        phrase.append(&[0; RATE * 10 / 1000]);
-        assert!(phrase.ended());
     }
 
     #[test]
-    fn pause_ends_phrase_after_preview() {
+    fn continuous_speech_ends_at_eight_seconds() {
         let mut phrase = Phrase::default();
-        phrase.append(&[0; RATE]);
+        phrase.append(&vec![4000; ms(7990)]);
         assert!(!phrase.ended());
-        phrase.append(&[4000; 9600]);
-        assert!(phrase.needs_preview());
-        phrase.preview = phrase.pcm.len();
-        phrase.append(&[0; RATE * 490 / 1000]);
-        assert!(!phrase.ended());
-        phrase.append(&[0; RATE * 10 / 1000]);
+        phrase.append(&[4000; ms(10)]);
         assert!(phrase.ended());
-        assert!(!phrase.needs_preview());
     }
 }
