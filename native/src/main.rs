@@ -231,13 +231,21 @@ fn microphone() -> Div {
         .child(bar(23., 4., white).absolute().top(px(62.)))
 }
 
+const BAR_SIZE: f32 = 5.;
+
+fn wave_strength(live: bool, level: f32, stage_height: f32) -> f32 {
+    let amplitude = if live { 40. + level * 165. } else { 100. };
+    // The waveform shares the ring's row. Its peaks must never resize it.
+    amplitude.min(stage_height - BAR_SIZE)
+}
+
 fn wave(count: usize, phase: f32, strength: f32, left: bool) -> Div {
     centered().gap(px(5.)).children((0..count).map(|n| {
         let i = if left { count - 1 - n } else { n } as f32;
         let f = 1. - i / count as f32;
         let y =
             f * (0.28 + 0.72 * (i * 1.74 + phase).sin().powi(2)) * (0.55 + 0.45 * (i * 0.38).cos());
-        bar(5., 5. + y * strength, TEAL).opacity(f * 0.8)
+        bar(BAR_SIZE, BAR_SIZE + y * strength, TEAL).opacity(f * 0.8)
     }))
 }
 
@@ -257,11 +265,12 @@ impl Render for Soundline {
         let elapsed = r.started.map_or(Duration::ZERO, |t| t.elapsed());
         let seconds = (r.elapsed + elapsed).as_secs();
         let phase = elapsed.as_secs_f32() * 2.;
-        let strength = if live { 40. + r.level * 165. } else { 100. };
+        let diameter = 140. * scale;
+        let stage_height = diameter + 52.;
+        let strength = wave_strength(live, r.level, stage_height);
         let opacity = r.finished.map_or(1., |t| {
             ((2.35 - t.elapsed().as_secs_f32()) / 0.55).clamp(0., 1.)
         });
-        let diameter = 140. * scale;
         let mic = centered()
             .size(px(diameter))
             .bg(rgb(TEAL))
@@ -321,12 +330,14 @@ impl Render for Soundline {
             )
             .child(
                 centered()
+                    .h(px(stage_height))
+                    .flex_none()
                     .mt(px(50. * scale))
                     .gap(px(14.))
                     .child(wave(count, phase - 2., strength, true))
                     .child(
                         centered()
-                            .size(px(diameter + 52.))
+                            .size(px(stage_height))
                             .rounded_full()
                             .bg(rgb(0xeffbf8))
                             .child(
@@ -511,6 +522,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waveform_fits_ring_at_all_window_scales() {
+        for scale in [0.75, 680. / 720., 1., 1.1] {
+            let height = 140. * scale + 52.;
+            for level in [0., 0.5, 1., 1.25] {
+                assert!(BAR_SIZE + wave_strength(true, level, height) <= height);
+            }
+            assert!(wave_strength(true, 1., height) > wave_strength(true, 0., height));
+        }
+    }
 
     #[test]
     fn isolates_live_sentence() {
