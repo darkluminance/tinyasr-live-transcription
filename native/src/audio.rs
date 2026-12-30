@@ -17,7 +17,7 @@ use std::{
 };
 
 const RATE: usize = 16_000;
-const PAUSE: usize = RATE * 16 / 10;
+const PAUSE: usize = RATE / 2; // 500 ms of silence
 const MAX_PHRASE: usize = RATE * 12;
 const WORKER: &str = "soundline-worker.exe";
 const MODEL: &str = "tinyasr-en-ru-uk-q4_0.gguf";
@@ -546,7 +546,7 @@ mod tests {
             phrase.append(&[if n % 4 == 0 { 6 } else { 75 }; 160]);
         }
         assert!(phrase.needs_preview());
-        for _ in 0..160 {
+        for _ in 0..50 {
             phrase.append(&[3; 160]);
         }
         assert!(phrase.ended());
@@ -566,14 +566,14 @@ mod tests {
     }
 
     #[test]
-    fn slow_speech_stays_in_one_phrase_after_five_seconds() {
+    fn short_pauses_do_not_split_long_phrases() {
         let mut phrase = Phrase::default();
         for _ in 0..4 {
             phrase.append(&[4000; RATE]);
-            phrase.append(&[0; RATE]);
+            phrase.append(&[0; RATE * 490 / 1000]);
             assert!(!phrase.ended());
         }
-        phrase.append(&[0; PAUSE - RATE]);
+        phrase.append(&[0; RATE * 10 / 1000]);
         assert!(phrase.ended());
     }
 
@@ -585,9 +585,9 @@ mod tests {
         phrase.append(&[4000; 9600]);
         assert!(phrase.needs_preview());
         phrase.preview = phrase.pcm.len();
-        phrase.append(&[0; RATE]);
+        phrase.append(&[0; RATE * 490 / 1000]);
         assert!(!phrase.ended());
-        phrase.append(&[0; PAUSE - RATE]);
+        phrase.append(&[0; RATE * 10 / 1000]);
         assert!(phrase.ended());
         assert!(!phrase.needs_preview());
     }
