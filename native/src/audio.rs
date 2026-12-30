@@ -46,7 +46,16 @@ impl Drop for Session {
     }
 }
 
-pub fn start() -> Session {
+pub fn input_devices() -> Vec<String> {
+    cpal::default_host()
+        .input_devices()
+        .into_iter()
+        .flatten()
+        .filter_map(|device| device.name().ok())
+        .collect()
+}
+
+pub fn start(device: Option<String>) -> Session {
     let (tx, events) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let session = Session {
@@ -54,7 +63,7 @@ pub fn start() -> Session {
         stop: stop.clone(),
     };
     thread::spawn(move || {
-        if let Err(err) = run(&tx, &stop) {
+        if let Err(err) = run(&tx, &stop, device.as_deref()) {
             let _ = tx.send(Event::Error(err.to_string()));
         }
         let _ = tx.send(Event::Stopped);
@@ -87,6 +96,14 @@ fn runtime() -> Result<PathBuf> {
         .join("runtime")
         .join(format!("{version:x}"));
     fs::create_dir_all(&root)?;
+    // Serialize extraction across concurrent launches. Windows may deny
+    // replacement once another process has started the embedded executable.
+    let install = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join("install.lock"))?;
+    install.lock()?;
     for ((name, data), expected) in files.into_iter().zip(hashes) {
         let path = root.join(name);
         if let Ok(mut file) = fs::File::open(&path) {
@@ -189,15 +206,24 @@ impl Resampler {
 
 type Input = std::result::Result<Vec<i16>, String>;
 
-fn microphone(tx: SyncSender<Input>) -> Result<cpal::Stream> {
-    let device = cpal::default_host()
-        .default_input_device()
-        .ok_or("No microphone found. Connect one and try again.")?;
+fn microphone(tx: SyncSender<Input>, selected: Option<&str>) -> Result<cpal::Stream> {
+    let host = cpal::default_host();
+    let device = match selected {
+        Some(name) => host
+            .input_devices()?
+            .find(|device| device.name().as_deref().ok() == Some(name))
+            .ok_or("Microphone disconnected. Choose another input.")?,
+        None => host
+            .default_input_device()
+            .ok_or("No microphone found. Connect one and try again.")?,
+    };
     let settings = device.default_input_config()?;
     let config = settings.config();
     let channels = config.channels as usize;
     let rate = config.sample_rate.0 as usize;
     let mut resampler = Resampler::default();
+    let mut channel = 0;
+    let mut energy = vec![0f32; channels];
     let errors = tx.clone();
     let stream = device.build_input_stream_raw(
         &config,
@@ -205,16 +231,23 @@ fn microphone(tx: SyncSender<Input>) -> Result<cpal::Stream> {
         move |data, _| {
             let mut pcm = Vec::with_capacity(data.len() / channels + 1);
             macro_rules! convert {
-                ($ty:ty) => {
-                    for frame in data.as_slice::<$ty>().unwrap().chunks_exact(channels) {
-                        let mono = frame
-                            .iter()
-                            .map(|&v| cpal::Sample::to_sample::<f32>(v))
-                            .sum::<f32>()
-                            / channels as f32;
-                        resampler.push(mono, rate, &mut pcm);
+                ($ty:ty) => {{
+                    let samples = data.as_slice::<$ty>().unwrap();
+                    // Some interfaces have only one connected input or a pair
+                    // with opposite polarity. Averaging can erase the voice.
+                    if channels > 1 {
+                        energy.fill(0.);
+                        for frame in samples.chunks_exact(channels) {
+                            for (e, &v) in energy.iter_mut().zip(frame) {
+                                *e += cpal::Sample::to_sample::<f32>(v).powi(2);
+                            }
+                        }
+                        channel = active_channel(&energy, channel);
                     }
-                };
+                    for &v in samples.iter().skip(channel).step_by(channels) {
+                        resampler.push(cpal::Sample::to_sample::<f32>(v), rate, &mut pcm);
+                    }
+                }};
             }
             match data.sample_format() {
                 cpal::SampleFormat::F32 => convert!(f32),
@@ -237,12 +270,28 @@ fn microphone(tx: SyncSender<Input>) -> Result<cpal::Stream> {
     Ok(stream)
 }
 
+fn active_channel(energy: &[f32], current: usize) -> usize {
+    let mut best = current;
+    for (i, &value) in energy.iter().enumerate() {
+        if value > energy[best] {
+            best = i;
+        }
+    }
+    // Avoid switching channels for small differences between stereo mics.
+    if energy[best] > energy[current] * 4. {
+        best
+    } else {
+        current
+    }
+}
+
 #[derive(Default)]
 struct Phrase {
     pcm: Vec<i16>,
     voiced: usize,
     silence: usize,
     preview: usize,
+    noise_floor: f32,
 }
 
 impl Phrase {
@@ -253,7 +302,12 @@ impl Phrase {
             .sum::<f32>();
         let rms = (energy / samples.len() as f32).sqrt();
         self.pcm.extend_from_slice(samples);
-        if rms > 0.009 {
+        // Raw WASAPI levels can be far lower than a browser's gain-controlled
+        // microphone. Follow background noise slowly up and quickly down.
+        let rate = if rms < self.noise_floor { 0.25 } else { 0.01 };
+        self.noise_floor += (rms - self.noise_floor) * rate;
+        let threshold = (self.noise_floor * 2.).clamp(0.00025, 0.009);
+        if rms > threshold {
             self.voiced += samples.len();
             self.silence = 0;
         } else {
@@ -262,7 +316,7 @@ impl Phrase {
                 self.pcm.drain(..self.pcm.len() - RATE / 5);
             }
         }
-        (rms * 12.).min(1.)
+        (rms * 12.).sqrt().min(1.)
     }
 
     fn ended(&self) -> bool {
@@ -285,13 +339,16 @@ impl Phrase {
             self.preview = self.pcm.len();
         }
         if complete {
-            *self = Self::default();
+            *self = Self {
+                noise_floor: self.noise_floor,
+                ..Self::default()
+            };
         }
         Ok(())
     }
 }
 
-fn run(tx: &Sender<Event>, stop: &AtomicBool) -> Result<()> {
+fn run(tx: &Sender<Event>, stop: &AtomicBool, device: Option<&str>) -> Result<()> {
     let root = runtime()?;
     if stop.load(Ordering::Relaxed) {
         return Ok(());
@@ -320,10 +377,12 @@ fn run(tx: &Sender<Event>, stop: &AtomicBool) -> Result<()> {
             }
         });
     } else {
-        stream = Some(microphone(input)?);
+        stream = Some(microphone(input, device)?);
     }
     tx.send(Event::Ready)?;
     let mut phrase = Phrase::default();
+    let mut last_input = Instant::now();
+    let mut has_signal = false;
     loop {
         let stopping = stop.load(Ordering::Relaxed);
         if stopping {
@@ -334,14 +393,21 @@ fn run(tx: &Sender<Event>, stop: &AtomicBool) -> Result<()> {
         let next = match rx.recv_timeout(Duration::from_millis(30)) {
             Ok(data) => data,
             Err(_) if stopping => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if last_input.elapsed() > Duration::from_secs(3) {
+                    return Err("No microphone input. Check Windows microphone access or select another input.".into());
+                }
+                continue;
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        last_input = Instant::now();
         // Consume queued audio first, avoiding stale drafts after a slow inference.
         let mut peak = 0f32;
         for data in std::iter::once(next).chain(rx.try_iter().take(256)) {
             for chunk in data?.chunks(160) {
                 peak = peak.max(phrase.append(chunk));
+                has_signal |= phrase.voiced > 0;
                 if phrase.ended() {
                     phrase.publish(&root, tx, true)?;
                 }
@@ -356,6 +422,11 @@ fn run(tx: &Sender<Event>, stop: &AtomicBool) -> Result<()> {
         }
     }
     drop(stream);
+    if !has_signal {
+        return Err(
+            "No signal. Unmute the mic, raise its input volume or select another input.".into(),
+        );
+    }
     phrase.publish(&root, tx, true)
 }
 
@@ -367,7 +438,7 @@ mod tests {
     #[ignore = "Set SOUNDLINE_TEST_WAV to a 16 kHz mono PCM16 speech recording"]
     fn fixture_transcription() {
         assert!(env::var_os("SOUNDLINE_TEST_WAV").is_some());
-        let session = start();
+        let session = start(None);
         let mut captions = vec![];
         loop {
             match session
@@ -383,6 +454,54 @@ mod tests {
         }
         assert!(!captions.is_empty(), "No final captions");
         println!("{}", captions.join(" "));
+    }
+
+    #[test]
+    #[ignore = "Set SOUNDLINE_TEST_WAV to a 16 kHz mono PCM16 speech recording"]
+    fn quiet_fixture_transcription() {
+        let root = runtime().unwrap();
+        let reader = hound::WavReader::open(env::var_os("SOUNDLINE_TEST_WAV").unwrap()).unwrap();
+        let quiet: Vec<i16> = reader
+            .into_samples::<i16>()
+            .map(|s| s.unwrap() / 20)
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        let mut phrase = Phrase::default();
+        for chunk in quiet.chunks(160) {
+            phrase.append(chunk);
+            if phrase.ended() {
+                phrase.publish(&root, &tx, true).unwrap();
+            }
+        }
+        phrase.publish(&root, &tx, true).unwrap();
+        assert!(
+            rx.try_iter()
+                .any(|event| matches!(event, Event::Caption(text, true) if !text.is_empty()))
+        );
+    }
+
+    #[test]
+    fn prefers_connected_channels_without_stereo_flapping() {
+        assert_eq!(active_channel(&[0., 1.], 0), 1);
+        assert_eq!(active_channel(&[1., 0.8], 1), 1);
+        assert_eq!(active_channel(&[1., 0.], 1), 0);
+    }
+
+    #[test]
+    fn quiet_speech_above_noise_floor_reaches_preview() {
+        let mut phrase = Phrase::default();
+        for _ in 0..100 {
+            phrase.append(&[3; 160]);
+        }
+        assert_eq!(phrase.voiced, 0);
+        for n in 0..60 {
+            phrase.append(&[if n % 4 == 0 { 6 } else { 75 }; 160]);
+        }
+        assert!(phrase.needs_preview());
+        for _ in 0..42 {
+            phrase.append(&[3; 160]);
+        }
+        assert!(phrase.ended());
     }
 
     #[test]

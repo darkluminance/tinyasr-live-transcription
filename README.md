@@ -9,8 +9,11 @@ Live English captions on Windows using TinyASR. Click the mic, speak, and watch 
 ## Run the Windows app
 
 1. Download **Soundline-Windows-x64.exe** using the link above and open it. No installer, Python, Rust, API key or separate model download is needed.
-2. Click the microphone or press **Space**. Speak into the default Windows input device.
-3. Click the stop square or press **Space** again. Choose **Copy all** or press **Ctrl+C** to copy the transcript. **Clear** resets the text and timer.
+2. Click the microphone or press **Space**. On first use, choose **Allow and start** to record or **Not now** to cancel. Soundline asks inside the app. Windows desktop microphone access must also be enabled.
+3. Speak into the selected input. To change it, stop recording and click **Windows default microphone** (or the selected microphone name) below the timer.
+4. Click the stop square or press **Space** again. Choose **Copy all** or press **Ctrl+C** to copy the transcript. **Clear** resets the text and timer.
+
+Soundline remembers your consent and selected input in `%LOCALAPPDATA%\Soundline\microphone.txt`. Choose **Revoke access** in the microphone menu to reset them. On Windows 11 the title bar uses a neutral color. Older versions may use the system title bar.
 
 Use a recent Windows 10 or 11 x64 installation with an AVX2, FMA, F16C and BMI2 capable CPU and Direct3D 11 graphics for GPUI. Recognition runs on the CPU. The executable is unsigned. Verify the download against the release's `SHA256SUMS.txt` with PowerShell if Windows flags an unfamiliar publisher.
 
@@ -87,6 +90,8 @@ The native app reads that file instead of the microphone while the variable is s
 
 ## Troubleshooting
 
+- **No signal** — Choose the physical microphone from the menu under the timer. A virtual mixer or unused interface channel can be silent. Check mute and Windows input volume.
+- **No speech detected** — Try a full English sentence. Short sounds may be too brief to transcribe.
 - **No audio** — Check the default input device and the Windows microphone privacy settings for desktop apps. For the web version, also check site permissions.
 - **Page won't open** — Run `python live.py` in a terminal and check the message. Use the exact loopback URL above. Opening the HTML file directly won't start the server.
 - **Missing model or engine** — Extract the complete source ZIP or clone the repository again. The desktop release is the single-file option.

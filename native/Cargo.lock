@@ -4442,14 +4442,16 @@ dependencies = [
 
 [[package]]
 name = "soundline"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cpal",
  "embed-resource",
  "gpui",
  "hound",
+ "raw-window-handle",
  "sha2 0.10.9",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

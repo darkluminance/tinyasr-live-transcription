@@ -1,11 +1,13 @@
 [package]
 name = "soundline"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 publish = false
 
 [dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm"] }
 gpui = { version = "0.2.2", default-features = false, features = ["windows-manifest"] }
 cpal = "0.15.3"
 tempfile = "3"

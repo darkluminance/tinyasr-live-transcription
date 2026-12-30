@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 
 mod audio;
+mod settings;
+use settings::{Input, Panel};
 
 use audio::{Event, Session};
 use gpui::{
@@ -126,6 +128,7 @@ struct Soundline {
     recorder: Recorder,
     focus: FocusHandle,
     ticking: bool,
+    input: Input,
 }
 
 impl Soundline {
@@ -155,6 +158,14 @@ impl Soundline {
     }
 
     fn toggle(&mut self, cx: &mut Context<Self>) {
+        if self.input.panel != Panel::Closed {
+            return;
+        }
+        if self.recorder.session.is_none() && !self.input.allowed {
+            self.input.panel = Panel::Consent;
+            cx.notify();
+            return;
+        }
         let r = &mut self.recorder;
         if let Some(session) = &r.session {
             if r.stopping {
@@ -166,7 +177,7 @@ impl Soundline {
         } else {
             r.error = None;
             r.draft.clear();
-            r.session = Some(audio::start());
+            r.session = Some(audio::start(self.input.selected.clone()));
         }
         self.wake(cx);
     }
@@ -232,6 +243,9 @@ fn wave(count: usize, phase: f32, strength: f32, left: bool) -> Div {
 
 impl Render for Soundline {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.input.panel != Panel::Closed {
+            return self.input_panel(cx).into_any_element();
+        }
         let r = &self.recorder;
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width);
@@ -347,11 +361,39 @@ impl Render for Soundline {
             )
             .child(
                 div()
+                    .id("input")
+                    .mt_2()
+                    .max_w(px(width - 48.))
+                    .truncate()
+                    .text_color(rgb(MUTED))
+                    .text_size(px(14.))
+                    .py_1()
+                    .px_3()
+                    .rounded_lg()
+                    .when(!active, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(rgb(0xe6faf5)))
+                            .on_click(cx.listener(|ui, _, _, cx| {
+                                ui.input.open_picker();
+                                cx.notify();
+                            }))
+                    })
+                    .child(format!(
+                        "{}{}",
+                        self.input
+                            .selected
+                            .as_deref()
+                            .unwrap_or("Windows default microphone"),
+                        if active { "" } else { "  ▾" }
+                    )),
+            )
+            .child(
+                div()
                     .flex_1()
                     .w_full()
                     .max_w(px(930.))
                     .px_5()
-                    .mt(px(30. * scale))
+                    .mt(px(12. * scale))
                     .opacity(opacity)
                     .text_center()
                     .text_size(px((width * 0.036).clamp(23., 40.) * scale))
@@ -402,6 +444,34 @@ impl Render for Soundline {
                         ),
                 )
             })
+            .into_any_element()
+    }
+}
+
+fn neutral_title_bar(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Dwm::*;
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(win) = handle.as_raw() else {
+        return;
+    };
+    // DWM uses COLORREF (BGR). Older Windows versions ignore these attributes.
+    for (attribute, color) in [
+        (DWMWA_CAPTION_COLOR, 0x00fd_fefcu32),
+        (DWMWA_TEXT_COLOR, 0x0028_2c14),
+        (DWMWA_BORDER_COLOR, 0x00dc_dcdc),
+    ] {
+        // SAFETY: GPUI owns the live HWND. DWM reads a DWORD synchronously.
+        unsafe {
+            DwmSetWindowAttribute(
+                win.hwnd.get() as _,
+                attribute as u32,
+                std::ptr::from_ref(&color).cast(),
+                size_of::<u32>() as u32,
+            );
+        }
     }
 }
 
@@ -420,6 +490,7 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| {
+                neutral_title_bar(window);
                 cx.new(|cx| {
                     let focus = cx.focus_handle();
                     window.focus(&focus);
@@ -427,6 +498,7 @@ fn main() {
                         recorder: Recorder::default(),
                         focus,
                         ticking: false,
+                        input: Input::load(),
                     }
                 })
             },
