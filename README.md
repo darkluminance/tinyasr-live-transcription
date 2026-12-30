@@ -1,0 +1,96 @@
+# Soundline
+
+Live English captions on Windows using TinyASR. Click the mic, speak, and watch the current sentence update. Completed phrases fade after a short pause. **Copy all** keeps the entire session available until you clear it or close the app.
+
+**[Download Soundline for Windows x64](https://github.com/darkluminance/tinyasr-live-transcription/releases/latest/download/Soundline-Windows-x64.exe)** · [Release notes and checksums](https://github.com/darkluminance/tinyasr-live-transcription/releases/latest) · [Run the web version](#run-the-web-version) · [Build from source](#build-from-source)
+
+![Soundline desktop app with its microphone and waveform](docs/windows.png)
+
+## Run the Windows app
+
+1. Download **Soundline-Windows-x64.exe** using the link above and open it. No installer, Python, Rust, API key or separate model download is needed.
+2. Click the microphone or press **Space**. Speak into the default Windows input device.
+3. Click the stop square or press **Space** again. Choose **Copy all** or press **Ctrl+C** to copy the transcript. **Clear** resets the text and timer.
+
+Use a recent Windows 10 or 11 x64 installation with an AVX2, FMA, F16C and BMI2 capable CPU and Direct3D 11 graphics for GPUI. Recognition runs on the CPU. The executable is unsigned. Verify the download against the release's `SHA256SUMS.txt` with PowerShell if Windows flags an unfamiliar publisher.
+
+```powershell
+Get-FileHash .\Soundline-Windows-x64.exe -Algorithm SHA256
+```
+
+## Run the web version
+
+On the same Windows CPU target, install [Python 3.11 or newer](https://www.python.org/downloads/windows/) and use Chrome or Edge. The repository includes the Windows engine and model. No pip packages, Node.js, Git LFS or compiler are required.
+
+[Download the source ZIP](https://github.com/darkluminance/tinyasr-live-transcription/archive/refs/heads/main.zip), extract it, and double-click **Start-Soundline.cmd**. Or run these commands from PowerShell.
+
+```powershell
+git clone https://github.com/darkluminance/tinyasr-live-transcription.git
+cd tinyasr-live-transcription
+python live.py --open
+```
+
+Allow microphone access at [127.0.0.1:8765](http://127.0.0.1:8765/). Keep the terminal open while using the page. Press **Ctrl+C** in the terminal to shut down the server. Copy the transcript before refreshing.
+
+![Soundline web app showing a live caption from a speech sample](docs/web.png)
+
+## How it works
+
+The Rust app uses GPUI and CPAL. The browser uses an AudioWorklet and a Python server bound to the loopback address. Both send short, growing portions of 16 kHz mono audio to the same local audio.cpp executable. Both select English even though the bundled model supports additional languages.
+
+- Drafts can change as TinyASR hears more context. Requests start after about 600 ms of buffered audio with speech detected. Drafts are requested about every 320 ms when processing keeps up. First words may take longer.
+- A pause usually ends a phrase. Continuous speech is split at eight seconds, which can interrupt a word. The final caption holds for 1.8 seconds and fades over 550 ms.
+- No cloud service is used. The desktop app unpacks and verifies the engine, model and notices under `%LOCALAPPDATA%\Soundline\runtime` when you first start recording. You can remove that directory after closing the app.
+- Short temporary WAV files are deleted after processing under normal operation. Transcripts stay in memory until cleared or closed. Copying places text on the system clipboard.
+
+## Build from source
+
+Install [stable Rust for Windows MSVC](https://rustup.rs/) and [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++** and the Windows SDK. Use an x64 Windows machine. Run the following from the repository root so Cargo reads `.cargo/config.toml`.
+
+```powershell
+cargo build --release --locked --manifest-path native/Cargo.toml
+.\native\target\release\soundline.exe
+```
+
+The Rust build embeds everything in `runtime/` required for recognition, plus the license bundle. Only the resulting EXE is needed on the destination machine. If GPUI cannot find the shader compiler, set `GPUI_FXC_PATH` to the full path of the Windows SDK's x64 `fxc.exe` before building.
+
+### Optional engine rebuild
+
+The prebuilt CLI is included for convenience. To replace it, install Git and CMake 3.20 or newer, then run the following in a fresh checkout. This builds the CPU-only TinyASR configuration with embedded model specifications and a static C++ runtime.
+
+```powershell
+git clone https://github.com/0xShug0/audio.cpp.git audio.cpp
+git -C audio.cpp checkout 1a5ef27a9ebd4931c2317804be7e891934657364
+.\scripts\build-engine.ps1
+cargo build --release --locked --manifest-path native/Cargo.toml
+```
+
+See [third-party sources](THIRD_PARTY.md) for the model, conversion instructions and licenses. To refresh the notice bundle after changing dependencies, build the Windows app with the audio.cpp checkout present, run `python notices/generate.py`, then rebuild the app.
+
+### Tests
+
+```powershell
+python -m unittest test_live
+cargo test --release --locked --manifest-path native/Cargo.toml
+```
+
+With the optional audio.cpp checkout, run the end-to-end tests using the recording shown in the screenshot.
+
+```powershell
+$env:SOUNDLINE_TEST_WAV = (Resolve-Path "audio.cpp/assets/asr_validation/librispeech/librispeech_test_clean_6930-75918-0000.wav").Path
+python -m unittest test_live
+cargo test --release --locked --manifest-path native/Cargo.toml -- --ignored --nocapture
+Remove-Item Env:SOUNDLINE_TEST_WAV
+```
+
+The native app reads that file instead of the microphone while the variable is set. The expected sentence is “Concord returned to its place amidst the tents.”
+
+## Troubleshooting
+
+- **No audio** — Check the default input device and the Windows microphone privacy settings for desktop apps. For the web version, also check site permissions.
+- **Page won't open** — Run `python live.py` in a terminal and check the message. Use the exact loopback URL above. Opening the HTML file directly won't start the server.
+- **Missing model or engine** — Extract the complete source ZIP or clone the repository again. The desktop release is the single-file option.
+
+## Licensing
+
+Soundline's original code is [MIT licensed](LICENSE). The bundled TinyASR weights, Silero VAD, audio.cpp and Rust dependencies have separate terms. See [THIRD_PARTY.md](THIRD_PARTY.md) for corresponding sources and [the distribution notices](notices/bundle.txt) for license texts.

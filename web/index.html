@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Soundline · Live transcription</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/style.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<header>
+<h1><svg viewBox="0 0 36 36"><path d="M3 15v6m7-12v18m8-23v28m8-21v14m7-10v6"/></svg>Soundline</h1>
+<span><svg viewBox="0 0 24 24"><path d="M12 2 4 5v6q0 7 8 11 8-4 8-11V5zM8 12l3 3 5-6"/></svg>On-device</span>
+</header>
+<main>
+<div class="stage">
+<canvas aria-hidden="true"></canvas>
+<button id="mic" aria-label="Start recording">
+<svg viewBox="0 0 48 48"><rect x="17" y="4" width="14" height="26" rx="7"/><path d="M10 21v2a14 14 0 0 0 28 0v-2M24 37v7m-7 0h14"/></svg>
+</button>
+</div>
+<h2 role="status" id="status">Click the mic to start</h2>
+<div id="timer">00:00</div>
+<div id="paper" aria-live="polite" aria-atomic="true"></div>
+<div class="tools">
+
+<button id="copy" disabled><svg viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4q0-1-2-1H5q-2 0-2 2v9q0 2 2 2"/></svg><span>Copy all</span></button>
+<button id="clear" disabled><svg viewBox="0 0 24 24"><path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7"/></svg>Clear</button>
+</div>
+</main>
+</body></html>

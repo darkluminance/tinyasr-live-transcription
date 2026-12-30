@@ -1,0 +1,412 @@
+//! One microphone session. The audio callback never waits for the recognizer.
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use sha2::{Digest, Sha256};
+use std::{
+    env, fs,
+    io::{self, Write},
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender, SyncSender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const RATE: usize = 16_000;
+const CLI: &str = "audiocpp_cli.exe";
+const MODEL: &str = "tinyasr-en-ru-uk-q4_0.gguf";
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+pub enum Event {
+    Ready,
+    Level(f32),
+    Caption(String, bool),
+    Error(String),
+    Stopped,
+}
+
+pub struct Session {
+    pub events: Receiver<Event>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Session {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub fn start() -> Session {
+    let (tx, events) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let session = Session {
+        events,
+        stop: stop.clone(),
+    };
+    thread::spawn(move || {
+        if let Err(err) = run(&tx, &stop) {
+            let _ = tx.send(Event::Error(err.to_string()));
+        }
+        let _ = tx.send(Event::Stopped);
+    });
+    session
+}
+
+// Use a separate directory per bundle. Verify cached contents and install
+// atomically so an interrupted first launch cannot leave a partial executable.
+fn runtime() -> Result<PathBuf> {
+    let files: [(&str, &[u8]); 3] = [
+        (CLI, include_bytes!("../../runtime/audiocpp_cli.exe")),
+        (
+            MODEL,
+            include_bytes!("../../runtime/tinyasr-en-ru-uk-q4_0.gguf"),
+        ),
+        (
+            "THIRD_PARTY.txt",
+            include_bytes!("../../notices/bundle.txt"),
+        ),
+    ];
+    let hashes = files.map(|(_, data)| Sha256::digest(data));
+    let mut key = Sha256::new();
+    for hash in &hashes {
+        key.update(hash);
+    }
+    let version = key.finalize();
+    let root = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("Missing LOCALAPPDATA")?)
+        .join("Soundline")
+        .join("runtime")
+        .join(format!("{version:x}"));
+    fs::create_dir_all(&root)?;
+    for ((name, data), expected) in files.into_iter().zip(hashes) {
+        let path = root.join(name);
+        if let Ok(mut file) = fs::File::open(&path) {
+            let mut actual = Sha256::new();
+            io::copy(&mut file, &mut actual)?;
+            if actual.finalize() == expected {
+                continue;
+            }
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(&root)?;
+        tmp.write_all(data)?;
+        tmp.persist(path)?;
+    }
+    Ok(root)
+}
+
+fn transcribe(root: &Path, pcm: &[i16]) -> Result<String> {
+    let wav = tempfile::Builder::new().suffix(".wav").tempfile_in(root)?;
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: RATE as u32,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::new(io::BufWriter::new(wav.as_file()), spec)?;
+    for &sample in pcm {
+        writer.write_sample(sample)?;
+    }
+    writer.finalize()?;
+    // Relative arguments avoid a non-ASCII user profile in the CLI's argv.
+    let mut child = Command::new(root.join(CLI))
+        .current_dir(root)
+        .args([
+            "--task",
+            "asr",
+            "--family",
+            "tinyasr",
+            "--model",
+            MODEL,
+            "--backend",
+            "cpu",
+            "--threads",
+            "4",
+            "--language",
+            "en",
+            "--audio",
+        ])
+        .arg(wav.path().file_name().unwrap())
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let started = Instant::now();
+    while child.try_wait()?.is_none() {
+        if started.elapsed() > Duration::from_secs(30) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("TinyASR timed out. Try again.".into());
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(format!("TinyASR failed ({})", output.status).into());
+    }
+    let stdout = String::from_utf8(output.stdout)?;
+    if let Some(text) = stdout.lines().find_map(|s| s.strip_prefix("text_output=")) {
+        return Ok(text.trim().to_owned());
+    }
+    if stdout.contains("speech_segments=[]") {
+        return Ok(String::new());
+    }
+    Err("Unexpected TinyASR response".into())
+}
+
+// Weighted averaging across sample boundaries keeps 44.1 and 48 kHz devices
+// synchronized with the recognizer even when callback sizes vary.
+#[derive(Default)]
+struct Resampler {
+    phase: usize,
+    sum: f32,
+}
+
+impl Resampler {
+    fn push(&mut self, sample: f32, input_rate: usize, out: &mut Vec<i16>) {
+        let mut left = RATE;
+        while left > 0 {
+            let take = left.min(input_rate - self.phase);
+            self.sum += sample * take as f32;
+            self.phase += take;
+            left -= take;
+            if self.phase == input_rate {
+                out.push(((self.sum / input_rate as f32).clamp(-1., 1.) * 32767.) as i16);
+                self.sum = 0.;
+                self.phase = 0;
+            }
+        }
+    }
+}
+
+type Input = std::result::Result<Vec<i16>, String>;
+
+fn microphone(tx: SyncSender<Input>) -> Result<cpal::Stream> {
+    let device = cpal::default_host()
+        .default_input_device()
+        .ok_or("No microphone found. Connect one and try again.")?;
+    let settings = device.default_input_config()?;
+    let config = settings.config();
+    let channels = config.channels as usize;
+    let rate = config.sample_rate.0 as usize;
+    let mut resampler = Resampler::default();
+    let errors = tx.clone();
+    let stream = device.build_input_stream_raw(
+        &config,
+        settings.sample_format(),
+        move |data, _| {
+            let mut pcm = Vec::with_capacity(data.len() / channels + 1);
+            macro_rules! convert {
+                ($ty:ty) => {
+                    for frame in data.as_slice::<$ty>().unwrap().chunks_exact(channels) {
+                        let mono = frame
+                            .iter()
+                            .map(|&v| cpal::Sample::to_sample::<f32>(v))
+                            .sum::<f32>()
+                            / channels as f32;
+                        resampler.push(mono, rate, &mut pcm);
+                    }
+                };
+            }
+            match data.sample_format() {
+                cpal::SampleFormat::F32 => convert!(f32),
+                cpal::SampleFormat::I16 => convert!(i16),
+                cpal::SampleFormat::I32 => convert!(i32),
+                cpal::SampleFormat::U16 => convert!(u16),
+                _ => {
+                    let _ = tx.try_send(Err("Unsupported microphone format".into()));
+                    return;
+                }
+            }
+            let _ = tx.try_send(Ok(pcm));
+        },
+        move |err| {
+            let _ = errors.try_send(Err(err.to_string()));
+        },
+        None,
+    )?;
+    stream.play()?;
+    Ok(stream)
+}
+
+#[derive(Default)]
+struct Phrase {
+    pcm: Vec<i16>,
+    voiced: usize,
+    silence: usize,
+    preview: usize,
+}
+
+impl Phrase {
+    fn append(&mut self, samples: &[i16]) -> f32 {
+        let energy = samples
+            .iter()
+            .map(|&s| (s as f32 / 32768.).powi(2))
+            .sum::<f32>();
+        let rms = (energy / samples.len() as f32).sqrt();
+        self.pcm.extend_from_slice(samples);
+        if rms > 0.009 {
+            self.voiced += samples.len();
+            self.silence = 0;
+        } else {
+            self.silence += samples.len();
+            if self.voiced == 0 && self.pcm.len() > RATE / 4 {
+                self.pcm.drain(..self.pcm.len() - RATE / 5);
+            }
+        }
+        (rms * 12.).min(1.)
+    }
+
+    fn ended(&self) -> bool {
+        self.pcm.len() >= RATE * 8
+            || (self.voiced > 0 && self.silence >= 6720)
+            || (self.pcm.len() >= RATE * 5 && self.silence >= 2560)
+    }
+
+    fn needs_preview(&self) -> bool {
+        let interval = if self.preview == 0 { 9600 } else { 5120 };
+        self.voiced >= 1600 && self.silence < 1920 && self.pcm.len() - self.preview >= interval
+    }
+
+    fn publish(&mut self, root: &Path, tx: &Sender<Event>, complete: bool) -> Result<()> {
+        if self.voiced >= 1280 {
+            let text = transcribe(root, &self.pcm)?;
+            if complete || !text.is_empty() {
+                tx.send(Event::Caption(text, complete))?;
+            }
+            self.preview = self.pcm.len();
+        }
+        if complete {
+            *self = Self::default();
+        }
+        Ok(())
+    }
+}
+
+fn run(tx: &Sender<Event>, stop: &AtomicBool) -> Result<()> {
+    let root = runtime()?;
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let (input, rx) = mpsc::sync_channel(256);
+    let mut stream = None;
+    if let Some(path) = env::var_os("SOUNDLINE_TEST_WAV") {
+        let reader = hound::WavReader::open(path)?;
+        let spec = reader.spec();
+        if spec.channels != 1 || spec.sample_rate != RATE as u32 || spec.bits_per_sample != 16 {
+            return Err("Expected 16 kHz mono PCM16 WAV".into());
+        }
+        thread::spawn(move || {
+            let mut samples = reader.into_samples::<i16>();
+            loop {
+                let block = samples
+                    .by_ref()
+                    .take(320)
+                    .collect::<hound::Result<Vec<_>>>();
+                if matches!(&block, Ok(s) if s.is_empty())
+                    || input.send(block.map_err(|e| e.to_string())).is_err()
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+    } else {
+        stream = Some(microphone(input)?);
+    }
+    tx.send(Event::Ready)?;
+    let mut phrase = Phrase::default();
+    loop {
+        let stopping = stop.load(Ordering::Relaxed);
+        if stopping {
+            // Inference may have been running when Stop was clicked. Flush
+            // the already captured tail before submitting the final phrase.
+            drop(stream.take());
+        }
+        let next = match rx.recv_timeout(Duration::from_millis(30)) {
+            Ok(data) => data,
+            Err(_) if stopping => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        // Consume queued audio first, avoiding stale drafts after a slow inference.
+        let mut peak = 0f32;
+        for data in std::iter::once(next).chain(rx.try_iter().take(256)) {
+            for chunk in data?.chunks(160) {
+                peak = peak.max(phrase.append(chunk));
+                if phrase.ended() {
+                    phrase.publish(&root, tx, true)?;
+                }
+            }
+        }
+        tx.send(Event::Level(peak))?;
+        if stopping {
+            break;
+        }
+        if !stop.load(Ordering::Relaxed) && phrase.needs_preview() {
+            phrase.publish(&root, tx, false)?;
+        }
+    }
+    drop(stream);
+    phrase.publish(&root, tx, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "Set SOUNDLINE_TEST_WAV to a 16 kHz mono PCM16 speech recording"]
+    fn fixture_transcription() {
+        assert!(env::var_os("SOUNDLINE_TEST_WAV").is_some());
+        let session = start();
+        let mut captions = vec![];
+        loop {
+            match session
+                .events
+                .recv_timeout(Duration::from_secs(40))
+                .unwrap()
+            {
+                Event::Caption(text, true) if !text.is_empty() => captions.push(text),
+                Event::Error(error) => panic!("{error}"),
+                Event::Stopped => break,
+                _ => {}
+            }
+        }
+        assert!(!captions.is_empty(), "No final captions");
+        println!("{}", captions.join(" "));
+    }
+
+    #[test]
+    fn resample_one_second() {
+        for rate in [8000, 16000, 44100, 48000] {
+            let mut resampler = Resampler::default();
+            let mut out = vec![];
+            for _ in 0..rate {
+                resampler.push(0.5, rate, &mut out);
+            }
+            assert_eq!(out.len(), RATE);
+            assert!(out.iter().all(|&s| s == 16383));
+        }
+    }
+
+    #[test]
+    fn pause_ends_phrase_after_preview() {
+        let mut phrase = Phrase::default();
+        phrase.append(&[0; RATE]);
+        assert!(!phrase.ended());
+        phrase.append(&[4000; 9600]);
+        assert!(phrase.needs_preview());
+        phrase.append(&[0; 6720]);
+        assert!(phrase.ended());
+        assert!(!phrase.needs_preview());
+    }
+}

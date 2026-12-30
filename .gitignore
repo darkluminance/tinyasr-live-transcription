@@ -1,0 +1,11 @@
+/audio.cpp/
+/.rust/
+/dist/
+/tasks/
+/native/target/
+__pycache__/
+*.pyc
+*.wav
+.env
+.vscode/
+.idea/
