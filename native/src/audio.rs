@@ -3,10 +3,10 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -17,7 +17,9 @@ use std::{
 };
 
 const RATE: usize = 16_000;
-const CLI: &str = "audiocpp_cli.exe";
+const PAUSE: usize = RATE * 16 / 10;
+const MAX_PHRASE: usize = RATE * 12;
+const WORKER: &str = "soundline-worker.exe";
 const MODEL: &str = "tinyasr-en-ru-uk-q4_0.gguf";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -75,7 +77,7 @@ pub fn start(device: Option<String>) -> Session {
 // atomically so an interrupted first launch cannot leave a partial executable.
 fn runtime() -> Result<PathBuf> {
     let files: [(&str, &[u8]); 3] = [
-        (CLI, include_bytes!("../../runtime/audiocpp_cli.exe")),
+        (WORKER, include_bytes!("../../runtime/soundline-worker.exe")),
         (
             MODEL,
             include_bytes!("../../runtime/tinyasr-en-ru-uk-q4_0.gguf"),
@@ -120,63 +122,81 @@ fn runtime() -> Result<PathBuf> {
     Ok(root)
 }
 
-fn transcribe(root: &Path, pcm: &[i16]) -> Result<String> {
-    let wav = tempfile::Builder::new().suffix(".wav").tempfile_in(root)?;
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: RATE as u32,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut writer = hound::WavWriter::new(io::BufWriter::new(wav.as_file()), spec)?;
-    for &sample in pcm {
-        writer.write_sample(sample)?;
+// One process owns one loaded model for the recording. Use a separate
+// pipe thread so the capture loop can time out even on a stalled write.
+struct Recognizer {
+    child: Child,
+    requests: Sender<Vec<u8>>,
+    replies: Receiver<io::Result<String>>,
+}
+
+impl Recognizer {
+    fn new(root: &Path) -> Result<Self> {
+        let mut child = Command::new(root.join(WORKER))
+            .current_dir(root)
+            .arg(MODEL)
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut input = child.stdin.take().unwrap();
+        let mut output = child.stdout.take().unwrap();
+        let (requests, rx) = mpsc::channel::<Vec<u8>>();
+        let (tx, replies) = mpsc::channel();
+        thread::spawn(move || {
+            for packet in rx {
+                let reply = (|| {
+                    input.write_all(&packet)?;
+                    let mut header = [0; 4];
+                    output.read_exact(&mut header)?;
+                    let size = u32::from_le_bytes(header) as usize;
+                    if size > 65536 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Invalid TinyASR reply",
+                        ));
+                    }
+                    let mut bytes = vec![0; size];
+                    output.read_exact(&mut bytes)?;
+                    String::from_utf8(bytes)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+                })();
+                if tx.send(reply).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            requests,
+            replies,
+        })
     }
-    writer.finalize()?;
-    // Relative arguments avoid a non-ASCII user profile in the CLI's argv.
-    let mut child = Command::new(root.join(CLI))
-        .current_dir(root)
-        .args([
-            "--task",
-            "asr",
-            "--family",
-            "tinyasr",
-            "--model",
-            MODEL,
-            "--backend",
-            "cpu",
-            "--threads",
-            "4",
-            "--language",
-            "en",
-            "--audio",
-        ])
-        .arg(wav.path().file_name().unwrap())
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let started = Instant::now();
-    while child.try_wait()?.is_none() {
-        if started.elapsed() > Duration::from_secs(30) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("TinyASR timed out. Try again.".into());
+
+    fn transcribe(&self, pcm: &[i16]) -> Result<String> {
+        let bytes = (pcm.len() * 2) as u32;
+        let mut packet = Vec::with_capacity(4 + bytes as usize);
+        packet.extend_from_slice(&bytes.to_le_bytes());
+        for sample in pcm {
+            packet.extend_from_slice(&sample.to_le_bytes());
         }
-        thread::sleep(Duration::from_millis(8));
+        self.requests
+            .send(packet)
+            .map_err(|_| "TinyASR stopped. Try again.")?;
+        let result = self
+            .replies
+            .recv_timeout(Duration::from_secs(30))
+            .map_err(|_| "TinyASR stopped responding. Try again.")??;
+        Ok(result.trim().to_owned())
     }
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        return Err(format!("TinyASR failed ({})", output.status).into());
+}
+
+impl Drop for Recognizer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
-    let stdout = String::from_utf8(output.stdout)?;
-    if let Some(text) = stdout.lines().find_map(|s| s.strip_prefix("text_output=")) {
-        return Ok(text.trim().to_owned());
-    }
-    if stdout.contains("speech_segments=[]") {
-        return Ok(String::new());
-    }
-    Err("Unexpected TinyASR response".into())
 }
 
 // Weighted averaging across sample boundaries keeps 44.1 and 48 kHz devices
@@ -320,19 +340,31 @@ impl Phrase {
     }
 
     fn ended(&self) -> bool {
-        self.pcm.len() >= RATE * 8
-            || (self.voiced > 0 && self.silence >= 6720)
-            || (self.pcm.len() >= RATE * 5 && self.silence >= 2560)
+        self.pcm.len() >= MAX_PHRASE || (self.voiced > 0 && self.silence >= PAUSE)
     }
 
     fn needs_preview(&self) -> bool {
-        let interval = if self.preview == 0 { 9600 } else { 5120 };
-        self.voiced >= 1600 && self.silence < 1920 && self.pcm.len() - self.preview >= interval
+        let interval = if self.preview == 0 {
+            RATE / 2
+        } else {
+            RATE / 5
+        };
+        // One last preview after the voice stops so the last word appears
+        // without waiting for the full pause timeout.
+        let tail =
+            self.silence >= RATE / 5 && self.preview < self.pcm.len().saturating_sub(self.silence);
+        self.voiced >= RATE / 10
+            && (tail || (self.silence < RATE / 8 && self.pcm.len() - self.preview >= interval))
     }
 
-    fn publish(&mut self, root: &Path, tx: &Sender<Event>, complete: bool) -> Result<()> {
+    fn publish(
+        &mut self,
+        recognizer: &Recognizer,
+        tx: &Sender<Event>,
+        complete: bool,
+    ) -> Result<()> {
         if self.voiced >= 1280 {
-            let text = transcribe(root, &self.pcm)?;
+            let text = recognizer.transcribe(&self.pcm)?;
             if complete || !text.is_empty() {
                 tx.send(Event::Caption(text, complete))?;
             }
@@ -353,6 +385,7 @@ fn run(tx: &Sender<Event>, stop: &AtomicBool, device: Option<&str>) -> Result<()
     if stop.load(Ordering::Relaxed) {
         return Ok(());
     }
+    let recognizer = Recognizer::new(&root)?;
     let (input, rx) = mpsc::sync_channel(256);
     let mut stream = None;
     if let Some(path) = env::var_os("SOUNDLINE_TEST_WAV") {
@@ -409,7 +442,7 @@ fn run(tx: &Sender<Event>, stop: &AtomicBool, device: Option<&str>) -> Result<()
                 peak = peak.max(phrase.append(chunk));
                 has_signal |= phrase.voiced > 0;
                 if phrase.ended() {
-                    phrase.publish(&root, tx, true)?;
+                    phrase.publish(&recognizer, tx, true)?;
                 }
             }
         }
@@ -418,7 +451,7 @@ fn run(tx: &Sender<Event>, stop: &AtomicBool, device: Option<&str>) -> Result<()
             break;
         }
         if !stop.load(Ordering::Relaxed) && phrase.needs_preview() {
-            phrase.publish(&root, tx, false)?;
+            phrase.publish(&recognizer, tx, false)?;
         }
     }
     drop(stream);
@@ -427,7 +460,7 @@ fn run(tx: &Sender<Event>, stop: &AtomicBool, device: Option<&str>) -> Result<()
             "No signal. Unmute the mic, raise its input volume or select another input.".into(),
         );
     }
-    phrase.publish(&root, tx, true)
+    phrase.publish(&recognizer, tx, true)
 }
 
 #[cfg(test)]
@@ -459,7 +492,7 @@ mod tests {
     #[test]
     #[ignore = "Set SOUNDLINE_TEST_WAV to a 16 kHz mono PCM16 speech recording"]
     fn quiet_fixture_transcription() {
-        let root = runtime().unwrap();
+        let recognizer = Recognizer::new(&runtime().unwrap()).unwrap();
         let reader = hound::WavReader::open(env::var_os("SOUNDLINE_TEST_WAV").unwrap()).unwrap();
         let quiet: Vec<i16> = reader
             .into_samples::<i16>()
@@ -470,14 +503,29 @@ mod tests {
         for chunk in quiet.chunks(160) {
             phrase.append(chunk);
             if phrase.ended() {
-                phrase.publish(&root, &tx, true).unwrap();
+                phrase.publish(&recognizer, &tx, true).unwrap();
             }
         }
-        phrase.publish(&root, &tx, true).unwrap();
+        phrase.publish(&recognizer, &tx, true).unwrap();
         assert!(
             rx.try_iter()
                 .any(|event| matches!(event, Event::Caption(text, true) if !text.is_empty()))
         );
+    }
+
+    #[test]
+    fn handles_leading_silence_and_sends_one_tail_preview() {
+        let mut phrase = Phrase::default();
+        for _ in 0..250 {
+            phrase.append(&[0; 160]);
+            assert!(!phrase.needs_preview());
+        }
+        phrase.append(&[3000; RATE / 2]);
+        phrase.append(&[0; RATE / 4]);
+        assert!(phrase.needs_preview());
+        phrase.preview = phrase.pcm.len();
+        phrase.append(&[0; RATE / 2]);
+        assert!(!phrase.needs_preview());
     }
 
     #[test]
@@ -498,7 +546,7 @@ mod tests {
             phrase.append(&[if n % 4 == 0 { 6 } else { 75 }; 160]);
         }
         assert!(phrase.needs_preview());
-        for _ in 0..42 {
+        for _ in 0..160 {
             phrase.append(&[3; 160]);
         }
         assert!(phrase.ended());
@@ -518,13 +566,28 @@ mod tests {
     }
 
     #[test]
+    fn slow_speech_stays_in_one_phrase_after_five_seconds() {
+        let mut phrase = Phrase::default();
+        for _ in 0..4 {
+            phrase.append(&[4000; RATE]);
+            phrase.append(&[0; RATE]);
+            assert!(!phrase.ended());
+        }
+        phrase.append(&[0; PAUSE - RATE]);
+        assert!(phrase.ended());
+    }
+
+    #[test]
     fn pause_ends_phrase_after_preview() {
         let mut phrase = Phrase::default();
         phrase.append(&[0; RATE]);
         assert!(!phrase.ended());
         phrase.append(&[4000; 9600]);
         assert!(phrase.needs_preview());
-        phrase.append(&[0; 6720]);
+        phrase.preview = phrase.pcm.len();
+        phrase.append(&[0; RATE]);
+        assert!(!phrase.ended());
+        phrase.append(&[0; PAUSE - RATE]);
         assert!(phrase.ended());
         assert!(!phrase.needs_preview());
     }

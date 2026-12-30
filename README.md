@@ -1,6 +1,6 @@
 # Soundline
 
-Live English captions on Windows using TinyASR. Click the mic, speak, and watch the current sentence update. Completed phrases fade after a short pause. **Copy all** keeps the entire session available until you clear it or close the app.
+Live English captions on Windows using TinyASR. Click the mic, speak, and watch the captions update. Completed phrases fade after a pause. **Copy all** keeps the entire session available until you clear it or close the app.
 
 **[Download Soundline for Windows x64](https://github.com/darkluminance/tinyasr-live-transcription/releases/latest/download/Soundline-Windows-x64.exe)** · [Release notes and checksums](https://github.com/darkluminance/tinyasr-live-transcription/releases/latest) · [Run the web version](#run-the-web-version) · [Build from source](#build-from-source)
 
@@ -39,12 +39,13 @@ Allow microphone access at [127.0.0.1:8765](http://127.0.0.1:8765/). Keep the te
 
 ## How it works
 
-The Rust app uses GPUI and CPAL. The browser uses an AudioWorklet and a Python server bound to the loopback address. Both send short, growing portions of 16 kHz mono audio to the same local audio.cpp executable. Both select English even though the bundled model supports additional languages.
+Both apps use the local audio.cpp engine with 16 kHz mono audio and select English. Drafts can change as TinyASR gets more context. The model processes growing clips, so the time to first words depends on the speech and CPU.
 
-- Drafts can change as TinyASR hears more context. Requests start after about 600 ms of buffered audio with speech detected. Drafts are requested about every 320 ms when processing keeps up. First words may take longer.
-- A pause usually ends a phrase. Continuous speech is split at eight seconds, which can interrupt a word. The final caption holds for 1.8 seconds and fades over 550 ms.
+- **Windows** uses GPUI and CPAL. A private worker loads TinyASR once per recording and receives audio through pipes in memory. The first draft request starts after about 500 ms of buffered audio with speech detected. Further requests run about every 200 ms when processing keeps up.
+- **Slow speech** stays together in the desktop app. A pause of about 1.6 seconds ends a phrase. Each recognition window is limited to 12 seconds, which can interrupt a word. Predicted sentence breaks no longer erase earlier words. The display keeps the most recent text that fits, holds completed captions for four seconds and fades over 550 ms. **Copy all** retains the full session.
+- **Web** uses an AudioWorklet and a Python loopback server. It runs the CLI for each request, starting at about 600 ms and updating roughly every 320 ms. Its maximum window is eight seconds and completed captions hold for 1.8 seconds.
 - No cloud service is used. The desktop app unpacks and verifies the engine, model and notices under `%LOCALAPPDATA%\Soundline\runtime` when you first start recording. You can remove that directory after closing the app.
-- Short temporary WAV files are deleted after processing under normal operation. Transcripts stay in memory until cleared or closed. Copying places text on the system clipboard.
+- Only the browser version writes temporary WAV files. It removes them after processing under normal operation. Transcripts stay in memory until cleared or closed. Copying places text on the system clipboard.
 
 ## Build from source
 
@@ -55,16 +56,17 @@ cargo build --release --locked --manifest-path native/Cargo.toml
 .\native\target\release\soundline.exe
 ```
 
-The Rust build embeds everything in `runtime/` required for recognition, plus the license bundle. Only the resulting EXE is needed on the destination machine. If GPUI cannot find the shader compiler, set `GPUI_FXC_PATH` to the full path of the Windows SDK's x64 `fxc.exe` before building.
+The Rust build embeds `runtime/soundline-worker.exe`, the GGUF model and the license bundle. Only the resulting EXE is needed on the destination machine. If GPUI cannot find the shader compiler, set `GPUI_FXC_PATH` to the full path of the Windows SDK's x64 `fxc.exe` before building.
 
 ### Optional engine rebuild
 
-The prebuilt CLI is included for convenience. To replace it, install Git and CMake 3.20 or newer, then run the following in a fresh checkout. This builds the CPU-only TinyASR configuration with embedded model specifications and a static C++ runtime.
+The web CLI and native worker are included prebuilt. To replace both, install Git and CMake 3.20 or newer, then run the following in a fresh checkout. This builds the CPU-only TinyASR configuration with embedded model specifications and a static C++ runtime.
 
 ```powershell
 git clone https://github.com/0xShug0/audio.cpp.git audio.cpp
 git -C audio.cpp checkout 1a5ef27a9ebd4931c2317804be7e891934657364
 .\scripts\build-engine.ps1
+.\scripts\build-worker.ps1
 cargo build --release --locked --manifest-path native/Cargo.toml
 ```
 

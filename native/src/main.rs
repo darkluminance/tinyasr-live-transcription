@@ -26,23 +26,58 @@ struct Recorder {
     history: String,
     draft: String,
     caption: String,
+    preceding: String,
     finished: Option<Instant>,
     copied: Option<Instant>,
 }
 
-fn current_sentence(text: &str) -> &str {
-    for (offset, _) in text.rmatch_indices(['.', '!', '?']) {
-        let tail = &text[offset + 1..];
-        if tail.starts_with(char::is_whitespace)
-            && tail.trim_start().starts_with(char::is_uppercase)
-        {
-            return tail.trim_start();
-        }
+const HOLD_SECONDS: f32 = 4.;
+const FADE_SECONDS: f32 = 0.55;
+
+// Keep the whole draft even when the offline model guesses sentence breaks.
+// Limit only the on-screen tail. Copy all uses the unabridged transcript.
+fn caption_tail(text: &str, limit: usize) -> &str {
+    match text.char_indices().rev().nth(limit) {
+        Some((index, _)) => text[index..]
+            .split_once(' ')
+            .map_or(&text[index..], |(_, rest)| rest),
+        None => text,
     }
-    text
 }
 
 impl Recorder {
+    fn receive_caption(&mut self, text: String, complete: bool) {
+        if text.is_empty() && self.draft.is_empty() {
+            return;
+        }
+        if self.finished.is_some() {
+            self.preceding = std::mem::take(&mut self.caption);
+        }
+        let text = if text.is_empty() {
+            std::mem::take(&mut self.draft)
+        } else {
+            text
+        };
+        let visible = if complete {
+            &text
+        } else {
+            text.strip_suffix('.').unwrap_or(&text)
+        };
+        self.caption = format!("{} {}", self.preceding, visible).trim().to_owned();
+        self.finished = complete.then(Instant::now);
+        if complete {
+            if !self.history.is_empty() {
+                self.history.push(' ');
+            }
+            self.history.push_str(&text);
+            self.draft.clear();
+            self.preceding.clear();
+            self.caption = caption_tail(&self.caption, 240).to_owned();
+        } else {
+            self.draft = text;
+        }
+    }
+
     fn freeze_timer(&mut self) {
         if let Some(start) = self.started.take() {
             self.elapsed += start.elapsed();
@@ -69,17 +104,7 @@ impl Recorder {
                 }
                 Event::Level(value) => self.level = self.level.max(value),
                 Event::Caption(text, final_result) => {
-                    self.caption = current_sentence(&text).to_owned();
-                    self.draft.clear();
-                    self.finished = final_result.then(Instant::now);
-                    if final_result {
-                        if !self.history.is_empty() && !text.is_empty() {
-                            self.history.push(' ');
-                        }
-                        self.history.push_str(&text);
-                    } else {
-                        self.draft = text;
-                    }
+                    self.receive_caption(text, final_result);
                 }
                 Event::Error(message) => self.error = Some(message),
                 Event::Stopped => {
@@ -92,9 +117,10 @@ impl Recorder {
         }
         if self
             .finished
-            .is_some_and(|t| t.elapsed().as_secs_f32() >= 2.35)
+            .is_some_and(|t| t.elapsed().as_secs_f32() >= HOLD_SECONDS + FADE_SECONDS)
         {
             self.caption.clear();
+            self.preceding.clear();
             self.finished = None;
         }
         if self
@@ -269,8 +295,19 @@ impl Render for Soundline {
         let stage_height = diameter + 52.;
         let strength = wave_strength(live, r.level, stage_height);
         let opacity = r.finished.map_or(1., |t| {
-            ((2.35 - t.elapsed().as_secs_f32()) / 0.55).clamp(0., 1.)
+            ((HOLD_SECONDS + FADE_SECONDS - t.elapsed().as_secs_f32()) / FADE_SECONDS).clamp(0., 1.)
         });
+        let font = (width * 0.036).clamp(23., 40.) * scale;
+        let font = if r.caption.chars().count() > 85 {
+            font.min(24. * scale)
+        } else {
+            font
+        };
+        let columns = (width.min(930.) - 40.) / (font * 0.57);
+        let lines = ((height - 400. * scale - 135.) / (font * 1.5))
+            .floor()
+            .max(2.);
+        let visible = caption_tail(&r.caption, (columns * lines) as usize);
         let mic = centered()
             .size(px(diameter))
             .bg(rgb(TEAL))
@@ -407,9 +444,10 @@ impl Render for Soundline {
                     .mt(px(12. * scale))
                     .opacity(opacity)
                     .text_center()
-                    .text_size(px((width * 0.036).clamp(23., 40.) * scale))
+                    .text_size(px(font))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(r.caption.clone()),
+                    .overflow_hidden()
+                    .child(visible.to_owned()),
             )
             .when(!r.history.is_empty() || !r.draft.is_empty(), |view| {
                 view.child(
@@ -535,8 +573,20 @@ mod tests {
     }
 
     #[test]
-    fn isolates_live_sentence() {
-        assert_eq!(current_sentence("One. Two! Three?"), "Three?");
-        assert_eq!(current_sentence("It is 3.14."), "It is 3.14.");
+    fn slow_speech_keeps_context_without_duplicating_history() {
+        let mut r = Recorder::default();
+        r.receive_caption("One. Two.".into(), false);
+        assert_eq!(r.caption, "One. Two");
+        r.receive_caption("One. Two.".into(), true);
+        r.receive_caption("Three.".into(), false);
+        r.receive_caption("Three more.".into(), true);
+        assert_eq!(r.history, "One. Two. Three more.");
+        assert_eq!(r.caption, r.history);
+        r.finished = Some(Instant::now() - Duration::from_secs(5));
+        r.poll();
+        assert!(r.caption.is_empty());
+        r.receive_caption("Next.".into(), false);
+        assert_eq!(r.caption, "Next");
+        assert_eq!(caption_tail("One. Two. Three.", 7), "Three.");
     }
 }
