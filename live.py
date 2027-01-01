@@ -1,5 +1,6 @@
 """Local TinyASR microphone bridge. Run with python live.py."""
 import json
+import os
 import subprocess
 import sys
 import webbrowser
@@ -9,6 +10,7 @@ import time
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parent
 AUDIO = ROOT / "runtime"
@@ -20,8 +22,28 @@ URL = f"http://{HOST}:{PORT}"
 LOCK = threading.Lock()
 
 
-def transcribe(pcm):
+def parse_hotwords(header):
+    if len(header) > 6000:
+        raise ValueError("Hotword list too large")
+    words = json.loads(unquote(header, errors="strict"))
+    if not isinstance(words, list) or len(words) > 64:
+        raise ValueError("Expected up to 64 hotwords")
+    for word in words:
+        if (not isinstance(word, str) or not word.strip() or len(word) > 64
+                or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in word)):
+            raise ValueError("Invalid hotword")
+        word.encode("utf-8")  # Reject unpaired JSON surrogates.
+    return list(dict.fromkeys(word.strip() for word in words))
+
+
+def transcribe(pcm, hotwords=()):
     with LOCK, tempfile.TemporaryDirectory() as folder:
+        env = os.environ.copy()
+        env.pop("SOUNDLINE_HOTWORDS", None)
+        if hotwords:
+            vocabulary = Path(folder) / "hotwords.txt"
+            vocabulary.write_text("\n".join(hotwords), encoding="utf-8", newline="\n")
+            env["SOUNDLINE_HOTWORDS"] = str(vocabulary)
         path = Path(folder) / "speech.wav"
         with wave.open(str(path), "wb") as wav:
             wav.setparams((1, 2, 16000, 0, "NONE", ""))
@@ -29,7 +51,7 @@ def transcribe(pcm):
         result = subprocess.run(
             [CLI, "--task", "asr", "--family", "tinyasr", "--model", MODEL.name,
              "--backend", "cpu", "--threads", "4", "--audio", path, "--language", "en"],
-            cwd=AUDIO, capture_output=True, timeout=30, encoding="utf-8", errors="replace",
+            cwd=AUDIO, env=env, capture_output=True, timeout=30, encoding="utf-8", errors="replace",
             creationflags=subprocess.CREATE_NO_WINDOW)
         if result.returncode:
             print(result.stderr[-500:])
@@ -69,14 +91,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(403)
         try:
             size = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
+            hotwords = parse_hotwords(self.headers.get("X-Hotwords", "[]"))
+        except (ValueError, RecursionError):
             size = 0
         if not 0 < size <= 32000 * 14 or size % 2:
             return self.send_error(400)
         try:
             pcm = self.rfile.read(size)
             start = time.perf_counter()
-            text = transcribe(pcm)
+            text = transcribe(pcm, hotwords)
             duration = (time.perf_counter() - start) * 1000
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
             print(error)

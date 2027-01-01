@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 
 mod audio;
+mod dialog;
+mod hotwords;
 mod settings;
 use settings::{Input, Panel};
 
@@ -306,10 +308,11 @@ impl Render for Soundline {
             .font_family("Segoe UI")
             .text_color(rgb(INK))
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|ui, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|ui, event: &KeyDownEvent, window, cx| {
                 if !event.is_held {
                     match event.keystroke.key.as_str() {
                         "space" => ui.toggle(cx),
+                        "," if event.keystroke.modifiers.control => open_hotwords(window),
                         "c" if event.keystroke.modifiers.control => ui.copy(cx),
                         _ => {}
                     }
@@ -341,7 +344,19 @@ impl Render for Soundline {
                             .text_size(px(14.))
                             .text_color(rgb(MUTED))
                             .child(bar(8., 8., TEAL))
-                            .child("On-device"),
+                            .child("On-device")
+                            .child(
+                                centered()
+                                    .id("hotword-settings")
+                                    .size(px(36.))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .font_family("Segoe MDL2 Assets")
+                                    .text_size(px(19.))
+                                    .hover(|s| s.bg(rgb(0xe6faf5)).text_color(rgb(INK)))
+                                    .on_click(|_, window, _| open_hotwords(window))
+                                    .child("\u{e713}"),
+                            ),
                     ),
             )
             .child(
@@ -473,6 +488,17 @@ impl Render for Soundline {
                 )
             })
             .into_any_element()
+    }
+}
+
+fn open_hotwords(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(win) = handle.as_raw()
+    {
+        // Keep GPUI polling the recorder while the native dialog runs its message loop.
+        let owner = win.hwnd.get();
+        std::thread::spawn(move || dialog::show(owner as _));
     }
 }
 

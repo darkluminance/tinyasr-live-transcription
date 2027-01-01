@@ -133,7 +133,12 @@ struct Recognizer {
 
 impl Recognizer {
     fn new(root: &Path) -> Result<Self> {
+        Self::with_hotwords(root, &crate::hotwords::worker_path()?)
+    }
+
+    fn with_hotwords(root: &Path, words: &Path) -> Result<Self> {
         let mut child = Command::new(root.join(WORKER))
+            .env("SOUNDLINE_HOTWORDS", words)
             .current_dir(root)
             .arg(MODEL)
             .creation_flags(0x08000000)
@@ -508,6 +513,36 @@ mod tests {
             rx.try_iter()
                 .any(|event| matches!(event, Event::Caption(text, true) if !text.is_empty()))
         );
+    }
+
+    #[test]
+    #[ignore = "Requires the audio.cpp LibriSpeech fixture"]
+    fn hotwords_update_in_one_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hotwords.txt");
+        let wav = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../audio.cpp/assets/asr_validation/librispeech/librispeech_test_clean_6930-75918-0001.wav"
+        );
+        let pcm: Vec<_> = hound::WavReader::open(wav)
+            .unwrap()
+            .into_samples::<i16>()
+            .take(RATE * 8)
+            .map(|s| s.unwrap())
+            .collect();
+        crate::hotwords::write_list(&file, "").unwrap();
+        let worker = Recognizer::with_hotwords(&runtime().unwrap(), &file).unwrap();
+        let baseline = worker.transcribe(&pcm).unwrap();
+        crate::hotwords::write_list(&file, "forwarded\r\nplentiful").unwrap();
+        let boosted = worker.transcribe(&pcm).unwrap();
+        for word in ["forwarded", "plentiful"] {
+            assert!(
+                !baseline.contains(word) && boosted.contains(word),
+                "{baseline} -> {boosted}"
+            );
+        }
+        crate::hotwords::write_list(&file, "").unwrap();
+        assert_eq!(worker.transcribe(&pcm).unwrap(), baseline);
     }
 
     #[test]

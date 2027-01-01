@@ -1,3 +1,16 @@
+#include <windows.h>
+
+101 DIALOGEX 0, 0, 268, 196
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Soundline - Hotwords"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Give names and uncommon terms a boost. Enter up to 64 words or phrases, one per line. Leave blank to turn off boosting.", -1, 12, 10, 244, 28
+    EDITTEXT 1001, 12, 40, 244, 116, ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON "Cancel", IDCANCEL, 140, 166, 55, 18
+    DEFPUSHBUTTON "Save", IDOK, 201, 166, 55, 18
+END
+
 1 ICON "soundline.ico"
 1 VERSIONINFO
 FILEVERSION 0,1,5,0

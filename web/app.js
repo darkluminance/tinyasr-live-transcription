@@ -5,6 +5,49 @@ const canvas = document.querySelector('canvas'), pen = canvas.getContext('2d')
 const reduced = matchMedia('(prefers-reduced-motion: reduce)')
 let level = 0, live = false, stream, context, node, clock, elapsed = 0
 
+const preferences = $('preferences'), hotwords = $('hotwords'), hotwordError = $('hotword-error')
+const storageKey = 'soundline.hotwords'
+function parseHotwords(input) {
+  const words = [...new Set(input.split(/\r?\n/).map(line => line.trim()).filter(Boolean))]
+  if (words.length > 64) throw Error('Keep up to 64 entries.')
+  if (words.some(word => [...word].length > 64)) throw Error('Keep each entry to 64 characters or fewer.')
+  if (words.some(word => /\p{Cc}/u.test(word))) throw Error('Remove tabs and other control characters.')
+  const header = encodeURIComponent(JSON.stringify(words))
+  if (header.length > 6000) throw Error('The list is too long. Shorten or remove a few entries.')
+  return {text:words.join('\n'), headers:words.length ? {'X-Hotwords':header} : {}}
+}
+let saved = parseHotwords('')
+try {
+  saved = parseHotwords(localStorage.getItem(storageKey) || '')
+} catch {
+  hotwordError.textContent = 'Could not load hotwords. Check browser storage settings.'
+}
+$('settings').onclick = () => {
+  hotwords.value = saved.text
+  preferences.showModal()
+}
+$('cancel').onclick = () => preferences.close()
+preferences.onclose = () => hotwordError.textContent = ''
+$('hotword-form').onsubmit = event => {
+  event.preventDefault()
+  let next
+  try {
+    next = parseHotwords(hotwords.value)
+  } catch (error) {
+    hotwordError.textContent = error.message
+    hotwords.focus()
+    return
+  }
+  try {
+    localStorage.setItem(storageKey, next.text)
+  } catch {
+    hotwordError.textContent = 'Allow site storage in this browser to save hotwords.'
+    return
+  }
+  saved = next
+  preferences.close()
+}
+
 function draw(t) {
   const w = canvas.clientWidth, h = canvas.clientHeight, scale = devicePixelRatio
   if (canvas.width !== Math.round(w*scale) || canvas.height !== Math.round(h*scale)) {
@@ -117,7 +160,7 @@ async function pump() {
     while (queue.length) {
       const job = queue.shift()
       const response = await fetch('/asr', {method:'POST', body:job.pcm,
-        headers:{'Content-Type':'application/octet-stream'}, signal:AbortSignal.timeout(35000)})
+        headers:{'Content-Type':'application/octet-stream', ...saved.headers}, signal:AbortSignal.timeout(35000)})
       if (!response.ok) throw Error('Transcription failed')
       const {text} = await response.json()
       draft = ''

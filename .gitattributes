@@ -6,3 +6,4 @@
 *.rs text eol=lf
 *.lock text eol=lf
 *.ico binary
+*.patch text eol=lf

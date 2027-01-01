@@ -1,0 +1,191 @@
+diff --git a/include/engine/community_models/tinyasr/decoder.h b/include/engine/community_models/tinyasr/decoder.h
+index 648fa64..41c4e0c 100644
+--- a/include/engine/community_models/tinyasr/decoder.h
++++ b/include/engine/community_models/tinyasr/decoder.h
+@@ -75,6 +75,7 @@ private:
+     float end_of_utterance(const EncoderOutput & encoded);
+
+     const Config & config_;
++    const std::vector<std::string> & vocabulary_;
+     std::vector<bool> banned_;
+     std::vector<float> embedding_;
+     std::vector<float> context_kernel_;
+diff --git a/src/community_models/tinyasr/decoder.cpp b/src/community_models/tinyasr/decoder.cpp
+index a3d7c05..94d69c5 100644
+--- a/src/community_models/tinyasr/decoder.cpp
++++ b/src/community_models/tinyasr/decoder.cpp
+@@ -2,6 +2,7 @@
+
+ #include "engine/community_models/tinyasr/text.h"
+ #include "engine/framework/decoders/tdt_decoder_runner.h"
++#include "engine/framework/io/text.h"
+ #include "engine/framework/modules/activation_modules.h"
+ #include "engine/framework/modules/linear_module.h"
+ #include "engine/framework/modules/primitive_modules.h"
+@@ -11,6 +12,10 @@
+
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
++#include <fstream>
++#include <map>
++#include <queue>
+ #include <functional>
+ #include <iterator>
+ #include <limits>
+@@ -27,6 +32,90 @@ constexpr int64_t kEndPredicted = 96;
+ constexpr int64_t kMaxSymbolsPerFrame = 10;
+ constexpr auto kNative = assets::TensorStorageType::Native;
+
++// Score decoded pieces rather than a single tokenization. A partial match borrows
++// credit to survive pruning, repaid on mismatch or at the end of the segment.
++class Hotwords {
++    struct Node {
++        std::map<char, size_t> next;
++        size_t fallback = 1;
++        float credit = 0;
++        bool complete = false;
++    };
++    static constexpr size_t dead = 1;
++    std::vector<Node> nodes_{2}; // root (word boundary), then unmatched word
++    std::vector<std::string> pieces_;
++
++    // On a phrase mismatch retain the longest suffix starting at a word boundary.
++    size_t transition(size_t state, char c) const {
++        while (state != dead) {
++            const auto & edges = nodes_[state].next;
++            const auto edge = edges.find(c);
++            if (edge != edges.end()) return edge->second;
++            state = nodes_[state].fallback;
++        }
++        return c == ' ' || c == '.' || c == ',' || c == '?' || c == '!' ? 0 : dead;
++    }
++
++public:
++    explicit Hotwords(const std::vector<std::string> & vocabulary) {
++#ifdef _WIN32
++        const auto * path = _wgetenv(L"SOUNDLINE_HOTWORDS");
++#else
++        const auto * path = std::getenv("SOUNDLINE_HOTWORDS");
++#endif
++        if (!path || !*path) return;
++        std::ifstream input{std::filesystem::path(path)};
++        if (!input) throw std::runtime_error("Cannot read Soundline hotwords");
++        std::string line;
++        while (std::getline(input, line)) {
++            line = io::lowercase_ascii(io::trim_ascii_whitespace(line));
++            if (line.empty()) continue;
++            size_t state = 0;
++            for (size_t i = 0; i < line.size(); ++i) {
++                auto & edges = nodes_[state].next;
++                const auto edge = edges.emplace(line[i], nodes_.size());
++                state = edge.first->second;
++                if (edge.second) {
++                    nodes_.emplace_back();
++                    nodes_.back().credit = std::min(2.5F, 0.5F * static_cast<float>(i + 1));
++                }
++            }
++            nodes_[state].complete = true;
++            nodes_[state].credit = 3.5F;
++        }
++        if (!enabled()) return;
++        std::queue<size_t> pending;
++        pending.push(0);
++        while (!pending.empty()) {
++            const auto & node = nodes_[pending.front()];
++            pending.pop();
++            for (const auto & [c, target] : node.next) {
++                nodes_[target].fallback = transition(node.fallback, c);
++                pending.push(target);
++            }
++        }
++        for (const auto & token : vocabulary) {
++            auto piece = io::lowercase_ascii(token_text(token));
++            for (auto pos = piece.find("\xE2\x96\x81"); pos != std::string::npos; pos = piece.find("\xE2\x96\x81", pos + 1))
++                piece.replace(pos, 3, " ");
++            pieces_.push_back(std::move(piece));
++        }
++    }
++
++    bool enabled() const { return nodes_.size() > 2; }
++    float unfinished(size_t state) const { return nodes_[state].complete ? 0 : nodes_[state].credit; }
++
++    float advance(size_t & state, int32_t id) const {
++        float score = -nodes_[state].credit;
++        for (char c : pieces_[static_cast<size_t>(id)]) {
++            const auto & node = nodes_[state];
++            state = transition(state, c);
++            if (state == 0 && node.complete) score += node.credit;
++        }
++        return score + nodes_[state].credit;
++    }
++};
++
+ core::TensorShape shape(std::initializer_list<int64_t> dims) {
+     return core::TensorShape::from_dims(dims);
+ }
+@@ -74,6 +163,7 @@ double log_sum_exp(const Range & range, const Score & score) {
+
+ Decoder::Decoder(const Assets & assets, const core::ExecutionContext & cpu)
+     : config_(assets.config),
++      vocabulary_(assets.tokens),
+       embedding_(assets.weights->require_f32(
+           "decoder.embedding.weight", std::vector<int64_t>{config_.vocab_size, config_.decoder_dim})),
+       context_kernel_(assets.weights->require_f32(
+@@ -371,6 +461,9 @@ float Decoder::end_of_utterance(const EncoderOutput & encoded) {
+ // furthest behind are extended first, best one first, until `beams` hypotheses that have left the frame are better than
+ // the best one still at it. Hypotheses with the same tokens at the same frame are merged.
+ DecodedSegment Decoder::decode_beam(const EncoderOutput & encoded, int64_t beams) {
++    const Hotwords hotwords(vocabulary_);
++    if (beams <= 1 && !hotwords.enabled()) return decode_greedy(encoded);
++    if (hotwords.enabled()) beams = std::max<int64_t>(3, beams);
+     struct Token {
+         int32_t id, frame, duration;
+         std::shared_ptr<const Token> previous;
+@@ -389,6 +482,7 @@ DecodedSegment Decoder::decode_beam(const EncoderOutput & encoded, int64_t beams
+         int64_t frame = 0;
+         int64_t symbols = 0;  // tokens emitted without leaving this frame
+         std::shared_ptr<Prediction> prediction;
++        size_t prefix = 0;
+     };
+     // A hypothesis is only extended after its own prediction was computed, so `before` always holds a state.
+     const auto predicted = [&](const Hypothesis & hypothesis) -> const State & {
+@@ -449,6 +543,13 @@ DecodedSegment Decoder::decode_beam(const EncoderOutput & encoded, int64_t beams
+             tokens.clear();
+             for_each_allowed([&](int32_t id) { tokens.emplace_back(token_scores_[static_cast<size_t>(id)], id); });
+             const double token_total = log_sum_exp(tokens, [](const auto & token) { return token.first; });
++            // Add contextual scores after acoustic normalization, before top-k pruning.
++            if (hotwords.enabled()) {
++                for (auto & [score, id] : tokens) {
++                    auto prefix = hypothesis.prefix;
++                    if (id != blank) score += hotwords.advance(prefix, id);
++                }
++            }
+             const double duration_total = log_sum_exp(duration_scores_, [](float score) { return score; });
+             // One token more than the beam: a blank with duration 0 and one with duration 1 are the same hypothesis.
+             const auto count = std::min(tokens.size(), static_cast<size_t>(beams + 1));
+@@ -469,6 +570,7 @@ DecodedSegment Decoder::decode_beam(const EncoderOutput & encoded, int64_t beams
+                             Token{token->second, static_cast<int32_t>(frame), durations_[i], hypothesis.last});
+                         candidate.text_hash = extend_hash(hypothesis.text_hash, token->second);
+                         candidate.prediction = prediction;
++                        if (hotwords.enabled()) hotwords.advance(candidate.prefix, token->second);
+                         if (step == 0 && hypothesis.symbols + 1 == kMaxSymbolsPerFrame) {
+                             step = 1;
+                         }
+@@ -481,6 +583,7 @@ DecodedSegment Decoder::decode_beam(const EncoderOutput & encoded, int64_t beams
+         }
+     }
+
++    for (auto & hypothesis : beam) hypothesis.score -= hotwords.unfinished(hypothesis.prefix);
+     auto & best = *std::min_element(beam.begin(), beam.end(), better);
+     state_ = predicted(best);
+     DecodedSegment result;
+@@ -506,7 +609,7 @@ DecodedSegment Decoder::decode(const EncoderOutput & encoded, int64_t language,
+     joiner_ = &joiners_.at(static_cast<size_t>(language));
+     language_ = language;
+     token_scores_.assign(static_cast<size_t>(config_.vocab_size), -std::numeric_limits<float>::infinity());
+-    auto result = beams > 1 ? decode_beam(encoded, beams) : decode_greedy(encoded);
++    auto result = decode_beam(encoded, beams);
+     if (has_end_) {
+         result.end_of_utterance = end_of_utterance(encoded);
+     }

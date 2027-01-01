@@ -3,6 +3,12 @@ $ErrorActionPreference = "Stop"
 if (!(Test-Path "audio.cpp/CMakeLists.txt")) {
     throw "Clone audio.cpp into the project root first. See README.md."
 }
+$patch = (Resolve-Path "scripts/tinyasr-hotwords.patch").Path
+git -C audio.cpp apply --reverse --check "$patch" 2>$null
+if ($LASTEXITCODE) {
+    git -C audio.cpp apply "$patch"
+    if ($LASTEXITCODE) { throw "Cannot apply hotword patch. Check the audio.cpp revision." }
+}
 cmake -S audio.cpp -B dist/engine -G "Visual Studio 17 2022" -A x64 `
     -DAUDIOCPP_MODEL_SET=custom `
     -DAUDIOCPP_MODELS=tinyasr `

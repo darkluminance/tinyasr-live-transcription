@@ -13,6 +13,8 @@ Live English captions on Windows using TinyASR. Click the mic, speak, and watch 
 3. Speak into the selected input. To change it, stop recording and click **Windows default microphone** (or the selected microphone name) below the timer.
 4. Click the stop square or press **Space** again. Choose **Copy all** or press **Ctrl+C** to copy the transcript. **Clear** resets the text and timer.
 
+Click the gear beside **On-device** to boost up to 64 words or phrases. Enter one per line, then choose **Save**. Changes apply to the next audio request, even during recording. Save an empty list to disable boosting. The Windows app keeps its own list in `%LOCALAPPDATA%\Soundline\hotwords.txt`, separate from the browser.
+
 Soundline remembers your consent and selected input in `%LOCALAPPDATA%\Soundline\microphone.txt`. Choose **Revoke access** in the microphone menu to reset them. On Windows 11 the title bar uses a neutral color. Older versions may use the system title bar.
 
 Use a recent Windows 10 or 11 x64 installation with an AVX2, FMA, F16C and BMI2 capable CPU and Direct3D 11 graphics for GPUI. Recognition runs on the CPU. The executable is unsigned. Verify the download against the release's `SHA256SUMS.txt` with PowerShell if Windows flags an unfamiliar publisher.
@@ -34,6 +36,10 @@ python live.py --open
 ```
 
 Allow microphone access at [127.0.0.1:8765](http://127.0.0.1:8765/). Keep the terminal open while using the page. Press **Ctrl+C** in the terminal to shut down the server. Copy the transcript before refreshing.
+
+Open the gear in the top right to boost names and specialized terms. Enter one per line and save. The next audio request uses the list, even during recording. Save an empty list to turn boosting off. This can improve recognition of similar sounds, but may slow captions or favor the wrong word.
+
+The list stays in this browser profile and is sent only to the local server. The server removes its temporary vocabulary file alongside the WAV after processing.
 
 ![Soundline web app showing a live caption from a speech sample](docs/web.png)
 
@@ -66,6 +72,7 @@ The web CLI and native worker are included prebuilt. To replace both, install Gi
 ```powershell
 git clone https://github.com/0xShug0/audio.cpp.git audio.cpp
 git -C audio.cpp checkout 1a5ef27a9ebd4931c2317804be7e891934657364
+# Applies scripts/tinyasr-hotwords.patch to the local audio.cpp checkout.
 .\scripts\build-engine.ps1
 .\scripts\build-worker.ps1
 cargo build --release --locked --manifest-path native/Cargo.toml
